@@ -1,0 +1,6 @@
+{
+  "name": "CreatorHub Studio",
+  "description": "Plataforma integral para creadores con Workspaces privados, generador de guiones con IA desde enlaces de YouTube, zona de revisión y publicador multiplataforma para YouTube, TikTok e Instagram.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
