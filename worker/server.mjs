@@ -141,6 +141,7 @@ async function downloadClipWithYtDlp({ url, startSec, endSec, quality }) {
   await fsp.mkdir(WORK_DIR, { recursive: true });
   const jobId = crypto.randomUUID();
   const outPath = path.join(WORK_DIR, `${jobId}.mp4`);
+  const outTemplate = path.join(WORK_DIR, `${jobId}.%(ext)s`);
 
   const maxH = Math.max(360, Math.min(1080, Number(quality) || 720));
   const safeStart = Math.max(0, Number(startSec) || 0);
@@ -148,53 +149,176 @@ async function downloadClipWithYtDlp({ url, startSec, endSec, quality }) {
     Number.isFinite(Number(endSec)) && Number(endSec) > safeStart + 1;
   const safeEnd = hasRange ? Math.min(safeStart + 240, Number(endSec)) : 0;
 
-  const args = [
-    '--no-playlist',
-    '--no-warnings',
-    '--merge-output-format',
-    'mp4',
-    '-f',
-    `bv*[height<=${maxH}][ext=mp4]+ba[ext=m4a]/b[height<=${maxH}][ext=mp4]/b[height<=${maxH}]/b`,
-    '-o',
-    outPath,
-  ];
+  const isYouTube = /youtube\.com|youtu\.be/i.test(url);
+  const hasCookies = Boolean(resolvedCookiesPath && fs.existsSync(resolvedCookiesPath));
+  const hasDeno = fs.existsSync('/usr/local/bin/deno');
 
-  if (resolvedCookiesPath && fs.existsSync(resolvedCookiesPath)) {
-    args.push('--cookies', resolvedCookiesPath);
-  } else if (/youtube\.com|youtu\.be/i.test(url)) {
-    args.push('--extractor-args', 'youtube:player_client=android,mweb,web');
-  }
-
-  if (hasRange) {
-    args.push(
-      '--download-sections',
-      `*${fmtSectionTime(safeStart)}-${fmtSectionTime(safeEnd)}`,
-      '--force-keyframes-at-cuts',
-    );
-  }
-
-  args.push(url);
-
-  try {
-    await execFileAsync('yt-dlp', args, {
-      timeout: 180_000,
-      maxBuffer: 16 * 1024 * 1024,
-    });
-    const stat = await fsp.stat(outPath);
-    if (stat.size < 8192) {
-      throw new Error('El clip descargado está vacío.');
+  const baseArgs = () => {
+    const a = [
+      '--no-playlist',
+      '--no-warnings',
+      '--no-check-certificates',
+      '--merge-output-format',
+      'mp4',
+      '--remote-components',
+      'ejs:github',
+      '-o',
+      outTemplate,
+    ];
+    if (hasDeno) {
+      a.push('--js-runtimes', 'deno');
     }
-    return { outPath, size: stat.size, offsetSec: hasRange ? safeStart : 0 };
-  } catch (err) {
-    await fsp.unlink(outPath).catch(() => {});
-    const stderr =
-      err && typeof err === 'object' && 'stderr' in err
-        ? String(err.stderr || '').trim().slice(-300)
-        : '';
-    const msg =
-      stderr || (err instanceof Error ? err.message : 'Error ejecutando yt-dlp');
-    throw new Error(msg);
+    if (hasRange) {
+      a.push(
+        '--download-sections',
+        `*${fmtSectionTime(safeStart)}-${fmtSectionTime(safeEnd)}`,
+        '--force-keyframes-at-cuts',
+      );
+    }
+    return a;
+  };
+
+  const strategies = isYouTube
+    ? [
+        // 1. Standard format cap + cookies (preferred with Deno/EJS)
+        {
+          name: 'yt_cookies_capped',
+          useCookies: hasCookies,
+          format: `bv*[height<=${maxH}]+ba/b[height<=${maxH}]/bv*+ba/b`,
+          extra: ['--extractor-args', 'youtube:player_client=default'],
+        },
+        // 2. Any format + cookies + broader clients (mweb / web / tv_embedded)
+        {
+          name: 'yt_cookies_any',
+          useCookies: hasCookies,
+          format: 'bv*+ba/b/best',
+          extra: [
+            '--extractor-args',
+            'youtube:player_client=mweb,web,tv_embedded',
+          ],
+        },
+        // 3. No cookies + mobile/tv clients (bypasses web-only SABR restrictions on public videos)
+        {
+          name: 'yt_public_clients',
+          useCookies: false,
+          format: `bv*[height<=${maxH}]+ba/b[height<=${maxH}]/bv*+ba/b/best`,
+          extra: [
+            '--extractor-args',
+            'youtube:player_client=android,ios,mweb,tv_embedded',
+          ],
+        },
+        // 4. Last resort: let yt-dlp choose any available format without extractor overrides
+        {
+          name: 'yt_auto',
+          useCookies: hasCookies,
+          format: null,
+          extra: [],
+        },
+      ]
+    : [
+        {
+          name: 'generic_capped',
+          useCookies: hasCookies,
+          format: `bv*[height<=${maxH}]+ba/b[height<=${maxH}]/bv*+ba/b/best`,
+          extra: [],
+        },
+        {
+          name: 'generic_auto',
+          useCookies: false,
+          format: null,
+          extra: [],
+        },
+      ];
+
+  const cleanupJobFiles = async () => {
+    try {
+      const files = await fsp.readdir(WORK_DIR);
+      await Promise.all(
+        files
+          .filter((f) => f.startsWith(jobId))
+          .map((f) => fsp.unlink(path.join(WORK_DIR, f)).catch(() => {})),
+      );
+    } catch {
+      // ignore cleanup errors
+    }
+  };
+
+  let lastError = 'Error ejecutando yt-dlp';
+
+  for (const strategy of strategies) {
+    // Skip duplicate cookie/no-cookie run when no cookies exist
+    if (strategy.name === 'yt_cookies_any' && !hasCookies) continue;
+
+    await cleanupJobFiles();
+    const args = baseArgs();
+    if (strategy.format) {
+      args.push('-f', strategy.format);
+    }
+    if (strategy.useCookies && resolvedCookiesPath) {
+      args.push('--cookies', resolvedCookiesPath);
+    }
+    if (strategy.extra.length > 0) {
+      args.push(...strategy.extra);
+    }
+    args.push(url);
+
+    try {
+      await execFileAsync('yt-dlp', args, {
+        timeout: 90_000,
+        maxBuffer: 16 * 1024 * 1024,
+      });
+
+      let actualPath = outPath;
+      if (!fs.existsSync(actualPath)) {
+        const files = await fsp.readdir(WORK_DIR);
+        const match = files.find(
+          (f) => f.startsWith(`${jobId}.`) && !f.endsWith('.part') && !f.endsWith('.ytdl'),
+        );
+        if (match) {
+          const foundPath = path.join(WORK_DIR, match);
+          await execFileAsync(
+            'ffmpeg',
+            [
+              '-y',
+              '-i',
+              foundPath,
+              '-c:v',
+              'libx264',
+              '-preset',
+              'veryfast',
+              '-crf',
+              '22',
+              '-c:a',
+              'aac',
+              '-movflags',
+              '+faststart',
+              outPath,
+            ],
+            { timeout: 120_000, maxBuffer: 16 * 1024 * 1024 },
+          );
+          await fsp.unlink(foundPath).catch(() => {});
+          actualPath = outPath;
+        }
+      }
+
+      const stat = await fsp.stat(actualPath);
+      if (stat.size >= 8192) {
+        return { outPath: actualPath, size: stat.size, offsetSec: hasRange ? safeStart : 0 };
+      }
+      lastError = 'El clip descargado está vacío.';
+    } catch (err) {
+      const stderr =
+        err && typeof err === 'object' && 'stderr' in err
+          ? String(err.stderr || '').trim().slice(-320)
+          : '';
+      lastError =
+        stderr || (err instanceof Error ? err.message : 'Error ejecutando yt-dlp');
+      console.warn(`[worker] strategy=${strategy.name} failed:`, lastError);
+    }
   }
+
+  await cleanupJobFiles();
+  throw new Error(lastError);
 }
 
 const server = http.createServer(async (req, res) => {
@@ -205,6 +329,7 @@ const server = http.createServer(async (req, res) => {
       ok: true,
       cookies: Boolean(resolvedCookiesPath && fs.existsSync(resolvedCookiesPath)),
       cookiesFormat: cookiesStatus,
+      deno: fs.existsSync('/usr/local/bin/deno'),
     });
     return;
   }
