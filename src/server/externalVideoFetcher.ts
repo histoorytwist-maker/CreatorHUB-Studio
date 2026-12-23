@@ -734,7 +734,12 @@ async function resolveWithCustomApi(params: {
   }
   await assertSafePublicHttpUrl(endpoint);
 
-  const apiKey = (process.env['CLIP_DOWNLOADER_API_KEY'] || '').trim();
+  const rawApiKey = (process.env['CLIP_DOWNLOADER_API_KEY'] || '').trim();
+  const apiKey = rawApiKey
+    .replace(/^CLIP_DOWNLOADER_API_KEY\s*=\s*/i, '')
+    .replace(/^Bearer\s+/i, '')
+    .replace(/^["']|["']$/g, '')
+    .trim();
   const headers: Record<string, string> = {
     Accept: 'application/json, video/mp4',
     'Content-Type': 'application/json',
@@ -760,6 +765,13 @@ async function resolveWithCustomApi(params: {
 
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
+      if (res.status === 401) {
+        throw new Error(
+          apiKey
+            ? 'Tu worker de Render rechazó CLIP_DOWNLOADER_API_KEY (HTTP 401). Copia el valor exacto de CLIP_DOWNLOADER_API_KEY en Render → Environment y pégalo idéntico en AI Studio → Secrets (sin espacios ni comillas).'
+            : 'Tu worker de Render pide clave (HTTP 401), pero CLIP_DOWNLOADER_API_KEY está vacío en AI Studio → Secrets.',
+        );
+      }
       throw new Error(
         `El servicio de descarga respondió HTTP ${res.status}${errText ? `: ${errText.slice(0, 140)}` : ''}`,
       );

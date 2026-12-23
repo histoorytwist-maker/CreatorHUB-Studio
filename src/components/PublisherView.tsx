@@ -303,7 +303,11 @@ export function PublisherView({
             `/api/workspaces/${workspaceId}/scripts/${script.id}/clip-video`,
           );
           if (!res.ok) return;
-          const blob = await res.blob();
+          const rawBlob = await res.blob();
+          const blob =
+            rawBlob.type === 'video/mp4'
+              ? rawBlob
+              : new Blob([rawBlob], { type: 'video/mp4' });
           if (clipFetchSeqRef.current !== seq) return;
           const file = new File([blob], `clip_${script.id}.mp4`, {
             type: 'video/mp4',
@@ -725,7 +729,15 @@ export function PublisherView({
     setLastPublication(null);
 
     const check = validatePublishForm();
-    if (!check.ok || (!videoFile && !canPublishDirectlyFromServer)) return;
+    if (!check.ok) return;
+    if (!videoFile && !canPublishDirectlyFromServer) {
+      setError(
+        hasWebClipReadyToCapture
+          ? 'Pulsa "Generar MP4 en Editor (1-clic)" arriba del vídeo (o sube un archivo MP4) para publicar.'
+          : 'Sube primero tu archivo de vídeo (.mp4, .mov o .webm) para poder publicar.',
+      );
+      return;
+    }
     const { platformIsoPayload } = check;
 
     if (reviewVideoElRef.current && !reviewVideoElRef.current.paused) {
@@ -1553,7 +1565,7 @@ export function PublisherView({
                   className={
                     aspectRatio === '16:9'
                       ? 'relative w-full aspect-video rounded-md overflow-hidden bg-black border border-zinc-800'
-                      : 'relative w-[240px] sm:w-[270px] aspect-[9/16] rounded-md overflow-hidden bg-black border border-zinc-800'
+                      : 'relative w-full max-w-[320px] sm:max-w-[340px] aspect-[9/16] rounded-md overflow-hidden bg-black border border-zinc-800'
                   }
                 >
                   <div
@@ -1575,16 +1587,9 @@ export function PublisherView({
                           ? renderedVideoUrl
                           : videoPreviewUrl
                       }
+                      controls
                       playsInline
                       preload="metadata"
-                      onClick={(e) => {
-                        const el = e.currentTarget;
-                        if (el.paused) {
-                          void el.play().catch(() => {});
-                        } else {
-                          el.pause();
-                        }
-                      }}
                       onLoadedMetadata={(e) => {
                         const el = e.currentTarget;
                         setVideoLoadError(null);
@@ -1624,7 +1629,7 @@ export function PublisherView({
                       onSeeked={(e) =>
                         setVideoCurrentTime(e.currentTarget.currentTime)
                       }
-                      className={`w-full h-full bg-black cursor-pointer ${
+                      className={`w-full h-full bg-black ${
                         aspectRatio === '1:1' && previewMode === 'live'
                           ? 'object-cover'
                           : 'object-contain'
@@ -2709,7 +2714,7 @@ export function PublisherView({
                     className={
                       aspectRatio === '16:9'
                         ? 'relative w-full aspect-video rounded-lg overflow-hidden bg-black border border-zinc-800'
-                        : 'relative w-[260px] sm:w-[290px] aspect-[9/16] rounded-lg overflow-hidden bg-black border border-zinc-800'
+                        : 'relative w-full max-w-[320px] sm:max-w-[340px] aspect-[9/16] rounded-lg overflow-hidden bg-black border border-zinc-800'
                     }
                   >
                     <div
@@ -2727,16 +2732,9 @@ export function PublisherView({
                             ? renderedVideoUrl
                             : videoPreviewUrl
                         }
+                        controls
                         playsInline
                         preload="auto"
-                        onClick={(e) => {
-                          const el = e.currentTarget;
-                          if (el.paused) {
-                            void el.play().catch(() => {});
-                          } else {
-                            el.pause();
-                          }
-                        }}
                         onPlay={() => setReviewVideoPlaying(true)}
                         onPause={() => {
                           setReviewVideoPlaying(false);
@@ -2753,7 +2751,7 @@ export function PublisherView({
                         onSeeked={(e) =>
                           setReviewVideoCurrentTime(e.currentTarget.currentTime)
                         }
-                        className={`w-full h-full bg-black cursor-pointer ${
+                        className={`w-full h-full bg-black ${
                           aspectRatio === '1:1' && previewMode === 'live'
                             ? 'object-cover'
                             : 'object-contain'
@@ -2969,18 +2967,18 @@ export function PublisherView({
                     )}
                   </div>
                 </div>
-
-                {error && (
-                  <div
-                    role="alert"
-                    className="flex items-start gap-2.5 p-3 rounded-lg bg-red-950/40 border border-red-800/70 text-xs text-red-200"
-                  >
-                    <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
-                    <span>{error}</span>
-                  </div>
-                )}
               </div>
             </div>
+
+            {error && (
+              <div
+                role="alert"
+                className="mx-6 mb-3 flex items-start gap-2.5 p-3 rounded-lg bg-red-950/50 border border-red-800/80 text-xs text-red-200"
+              >
+                <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                <span>{error}</span>
+              </div>
+            )}
 
             {/* Modal Footer */}
             <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4 border-t border-zinc-800/80 bg-[#0d0d11]">

@@ -15,13 +15,47 @@ const COOKIES_B64 = (process.env.YTDLP_COOKIES_B64 || '').trim();
 const WORK_DIR = path.join(os.tmpdir(), 'creatorhub_worker');
 
 let resolvedCookiesPath = COOKIES_PATH;
+let cookiesStatus = COOKIES_PATH && fs.existsSync(COOKIES_PATH) ? 'file' : 'none';
+
+function resolveCookiesBuffer(raw) {
+  const cleaned = raw.trim().replace(/^(['"])([\s\S]*)\1$/, '$2').trim();
+  if (!cleaned) return { buf: null, status: 'none' };
+
+  // Support pasting raw Netscape cookies.txt content directly (even into YTDLP_COOKIES_B64)
+  if (
+    /^#\s*Netscape\s+HTTP\s+Cookie\s+File/i.test(cleaned) ||
+    /(^|\n)[^\n#]*\t(?:TRUE|FALSE)\t/i.test(cleaned)
+  ) {
+    return { buf: Buffer.from(cleaned, 'utf8'), status: 'raw_netscape' };
+  }
+
+  // Otherwise decode as Base64 (stripping whitespace/newlines)
+  const b64 = cleaned.replace(/\s+/g, '');
+  const decoded = Buffer.from(b64, 'base64');
+  const text = decoded.toString('utf8');
+  if (
+    text.includes('\uFFFD') ||
+    (!/netscape\s+http\s+cookie\s+file/i.test(text) && !/\t(?:TRUE|FALSE)\t/i.test(text))
+  ) {
+    return { buf: null, status: 'invalid' };
+  }
+  return { buf: Buffer.from(text, 'utf8'), status: 'base64' };
+}
+
 if (!resolvedCookiesPath && COOKIES_B64) {
   try {
-    fs.mkdirSync(WORK_DIR, { recursive: true });
-    const target = path.join(WORK_DIR, 'cookies.txt');
-    fs.writeFileSync(target, Buffer.from(COOKIES_B64, 'base64'));
-    resolvedCookiesPath = target;
+    const { buf, status } = resolveCookiesBuffer(COOKIES_B64);
+    cookiesStatus = status;
+    if (buf) {
+      fs.mkdirSync(WORK_DIR, { recursive: true });
+      const target = path.join(WORK_DIR, 'cookies.txt');
+      fs.writeFileSync(target, buf);
+      resolvedCookiesPath = target;
+    } else {
+      console.warn(`YTDLP_COOKIES_B64 ignored (status=${status}).`);
+    }
   } catch (err) {
+    cookiesStatus = 'invalid';
     console.warn('Could not decode YTDLP_COOKIES_B64:', err?.message || err);
   }
 }
@@ -127,6 +161,8 @@ async function downloadClipWithYtDlp({ url, startSec, endSec, quality }) {
 
   if (resolvedCookiesPath && fs.existsSync(resolvedCookiesPath)) {
     args.push('--cookies', resolvedCookiesPath);
+  } else if (/youtube\.com|youtu\.be/i.test(url)) {
+    args.push('--extractor-args', 'youtube:player_client=android,mweb,web');
   }
 
   if (hasRange) {
@@ -165,7 +201,11 @@ const server = http.createServer(async (req, res) => {
   const reqUrl = new URL(req.url || '/', `http://localhost:${PORT}`);
 
   if (req.method === 'GET' && reqUrl.pathname === '/health') {
-    sendJson(res, 200, { ok: true, cookies: Boolean(resolvedCookiesPath && fs.existsSync(resolvedCookiesPath)) });
+    sendJson(res, 200, {
+      ok: true,
+      cookies: Boolean(resolvedCookiesPath && fs.existsSync(resolvedCookiesPath)),
+      cookiesFormat: cookiesStatus,
+    });
     return;
   }
 

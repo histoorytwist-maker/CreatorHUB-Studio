@@ -4944,32 +4944,48 @@ app.post(
       let sourceVideoOriginalName = uploadedFile?.originalname ?? '';
 
       if (!uploadedFile) {
+        let clipExpired = false;
         if (scriptId) {
           const info = await getScriptClipVideoInfo(workspaceId, scriptId);
           const serverPath = resolveGeneratedClipPath(info?.clipVideoKey);
-          if (serverPath && fs.existsSync(serverPath)) {
-            copiedServerClipPath = path.join(
-              UPLOAD_BASE_DIR,
-              `pub_srv_${crypto.randomUUID()}.mp4`,
-            );
-            await fsPromises.copyFile(serverPath, copiedServerClipPath);
-            const stat = await fsPromises.stat(copiedServerClipPath);
-            const safeSlug =
-              (info?.viralTitle ?? '')
-                .toLowerCase()
-                .replace(/[^a-z0-9]+/g, '_')
-                .replace(/^_|_$/g, '')
-                .slice(0, 48) || `clip_${scriptId}`;
-            sourceVideoPath = copiedServerClipPath;
-            sourceVideoMime = 'video/mp4';
-            sourceVideoSize = stat.size;
-            sourceVideoOriginalName = `${safeSlug}.mp4`;
+          if (serverPath && info?.clipVideoKey) {
+            if (!fs.existsSync(serverPath)) {
+              const persistedBuf = await loadClipVideoBlob(
+                workspaceId,
+                info.clipVideoKey,
+              );
+              if (persistedBuf) {
+                await fsPromises.mkdir(GENERATED_CLIPS_DIR, { recursive: true });
+                await fsPromises.writeFile(serverPath, persistedBuf);
+              } else {
+                clipExpired = true;
+              }
+            }
+            if (fs.existsSync(serverPath)) {
+              copiedServerClipPath = path.join(
+                UPLOAD_BASE_DIR,
+                `pub_srv_${crypto.randomUUID()}.mp4`,
+              );
+              await fsPromises.copyFile(serverPath, copiedServerClipPath);
+              const stat = await fsPromises.stat(copiedServerClipPath);
+              const safeSlug =
+                (info.viralTitle ?? '')
+                  .toLowerCase()
+                  .replace(/[^a-z0-9]+/g, '_')
+                  .replace(/^_|_$/g, '')
+                  .slice(0, 48) || `clip_${scriptId}`;
+              sourceVideoPath = copiedServerClipPath;
+              sourceVideoMime = 'video/mp4';
+              sourceVideoSize = stat.size;
+              sourceVideoOriginalName = `${safeSlug}.mp4`;
+            }
           }
         }
         if (!sourceVideoPath) {
           res.status(400).json({
-            error:
-              'Captura primero el clip desde la web o sube un archivo de vídeo (.mp4, .mov o .webm).',
+            error: clipExpired
+              ? 'El archivo MP4 temporal de este clip ya expiró en el servidor. Sube tu MP4 o vuelve a generarlo.'
+              : 'Captura primero el clip desde la web o sube un archivo de vídeo (.mp4, .mov o .webm).',
           });
           return;
         }
