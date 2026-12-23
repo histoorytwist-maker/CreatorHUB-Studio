@@ -4,7 +4,7 @@ import fsp from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -13,6 +13,111 @@ const API_KEY = (process.env.CLIP_DOWNLOADER_API_KEY || '').trim();
 const COOKIES_PATH = (process.env.YTDLP_COOKIES_PATH || '').trim();
 const COOKIES_B64 = (process.env.YTDLP_COOKIES_B64 || '').trim();
 const WORK_DIR = path.join(os.tmpdir(), 'creatorhub_worker');
+const BGUTIL_DIR = (process.env.BGUTIL_DIR || '/opt/bgutil').trim();
+const BGUTIL_PORT = Number(process.env.BGUTIL_PORT || 4416);
+const DENO_BIN = fs.existsSync('/usr/local/bin/deno') ? '/usr/local/bin/deno' : 'deno';
+
+let potServerReady = false;
+let potServerError = null;
+let potChild = null;
+let ytdlpVersion = null;
+
+async function detectYtDlpVersion() {
+  try {
+    const { stdout } = await execFileAsync('yt-dlp', ['--version'], { timeout: 5000 });
+    ytdlpVersion = String(stdout || '').trim() || null;
+  } catch {
+    ytdlpVersion = null;
+  }
+}
+
+function pingPotServer() {
+  return new Promise((resolve) => {
+    const req = http.get(
+      { hostname: '127.0.0.1', port: BGUTIL_PORT, path: '/ping', timeout: 1500 },
+      (res) => {
+        res.resume();
+        resolve(res.statusCode === 200);
+      },
+    );
+    req.on('error', () => resolve(false));
+    req.on('timeout', () => {
+      req.destroy();
+      resolve(false);
+    });
+  });
+}
+
+function startBgutilPotServer() {
+  const mainTs = path.join(BGUTIL_DIR, 'src', 'main.ts');
+  const nodeMods = path.join(BGUTIL_DIR, 'node_modules');
+  if (!fs.existsSync('/usr/local/bin/deno') || !fs.existsSync(mainTs) || !fs.existsSync(nodeMods)) {
+    return;
+  }
+  try {
+    const child = spawn(
+      DENO_BIN,
+      [
+        'run',
+        '--allow-env',
+        '--allow-net',
+        '--allow-ffi=.',
+        '--allow-read=.',
+        '../src/main.ts',
+        '--host',
+        '127.0.0.1',
+        '--port',
+        String(BGUTIL_PORT),
+      ],
+      {
+        cwd: nodeMods,
+        env: {
+          ...process.env,
+          DENO_DIR: path.join(BGUTIL_DIR, '.cache', 'deno'),
+          DENO_NO_PROMPT: '1',
+          DENO_NO_UPDATE_CHECK: '1',
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+    potChild = child;
+    child.stderr?.on('data', (chunk) => {
+      const msg = String(chunk || '').trim();
+      if (msg) {
+        potServerError = msg.slice(-240);
+        console.warn('[bgutil stderr]', msg.slice(0, 300));
+      }
+    });
+    child.on('exit', (code, signal) => {
+      potServerReady = false;
+      potChild = null;
+      if (code !== 0 && !signal) {
+        console.warn(`[bgutil] exited with code=${code}`);
+        setTimeout(startBgutilPotServer, 5000).unref();
+      }
+    });
+    const waitReady = async () => {
+      for (let i = 0; i < 20; i += 1) {
+        if (!potChild) return;
+        const ok = await pingPotServer();
+        if (ok) {
+          potServerReady = true;
+          potServerError = null;
+          console.log(`[bgutil] ready on 127.0.0.1:${BGUTIL_PORT}`);
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 500));
+      }
+    };
+    void waitReady();
+  } catch (err) {
+    potServerError = err instanceof Error ? err.message : String(err);
+    console.warn('[bgutil] failed to start:', potServerError);
+  }
+}
+
+void detectYtDlpVersion();
+startBgutilPotServer();
 
 let resolvedCookiesPath = COOKIES_PATH;
 let cookiesStatus = COOKIES_PATH && fs.existsSync(COOKIES_PATH) ? 'file' : 'none';
@@ -180,36 +285,43 @@ async function downloadClipWithYtDlp({ url, startSec, endSec, quality }) {
 
   const strategies = isYouTube
     ? [
-        // 1. Standard format cap + cookies (preferred with Deno/EJS)
+        // 1. Default yt-dlp + cookies (automatically uses Deno EJS + local bgutil PO Token server)
         {
-          name: 'yt_cookies_capped',
+          name: 'yt_cookies_default',
           useCookies: hasCookies,
           format: `bv*[height<=${maxH}]+ba/b[height<=${maxH}]/bv*+ba/b`,
-          extra: ['--extractor-args', 'youtube:player_client=default'],
+          extra: [],
         },
-        // 2. Any format + cookies + broader clients (mweb / web / tv_embedded)
+        // 2. Cookies + web_safari / mweb / web clients with any available format
         {
-          name: 'yt_cookies_any',
+          name: 'yt_cookies_web',
           useCookies: hasCookies,
           format: 'bv*+ba/b/best',
           extra: [
             '--extractor-args',
-            'youtube:player_client=mweb,web,tv_embedded',
+            'youtube:player_client=web_safari,mweb,web',
           ],
         },
-        // 3. No cookies + mobile/tv clients (bypasses web-only SABR restrictions on public videos)
+        // 3. No cookies + android_vr / tv / mweb (works for public videos even on strict datacenter IPs)
         {
-          name: 'yt_public_clients',
+          name: 'yt_public_android_vr',
           useCookies: false,
           format: `bv*[height<=${maxH}]+ba/b[height<=${maxH}]/bv*+ba/b/best`,
           extra: [
             '--extractor-args',
-            'youtube:player_client=android,ios,mweb,tv_embedded',
+            'youtube:player_client=android_vr,tv,mweb',
           ],
         },
-        // 4. Last resort: let yt-dlp choose any available format without extractor overrides
+        // 4. No cookies + default (with PO Token provider if running)
         {
-          name: 'yt_auto',
+          name: 'yt_public_default',
+          useCookies: false,
+          format: 'bv*+ba/b/best',
+          extra: [],
+        },
+        // 5. Last resort: let yt-dlp auto-select format with cookies and no extractor overrides
+        {
+          name: 'yt_cookies_auto',
           useCookies: hasCookies,
           format: null,
           extra: [],
@@ -244,10 +356,16 @@ async function downloadClipWithYtDlp({ url, startSec, endSec, quality }) {
   };
 
   let lastError = 'Error ejecutando yt-dlp';
+  const strategyErrors = [];
 
   for (const strategy of strategies) {
-    // Skip duplicate cookie/no-cookie run when no cookies exist
-    if (strategy.name === 'yt_cookies_any' && !hasCookies) continue;
+    // Skip duplicate cookie/no-cookie runs when no cookies exist
+    if (
+      !hasCookies &&
+      (strategy.name === 'yt_cookies_web' || strategy.name === 'yt_cookies_auto')
+    ) {
+      continue;
+    }
 
     await cleanupJobFiles();
     const args = baseArgs();
@@ -309,27 +427,57 @@ async function downloadClipWithYtDlp({ url, startSec, endSec, quality }) {
     } catch (err) {
       const stderr =
         err && typeof err === 'object' && 'stderr' in err
-          ? String(err.stderr || '').trim().slice(-320)
+          ? String(err.stderr || '').trim().slice(-220)
           : '';
       lastError =
         stderr || (err instanceof Error ? err.message : 'Error ejecutando yt-dlp');
+      strategyErrors.push(`${strategy.name}: ${lastError.replace(/\s+/g, ' ').slice(0, 180)}`);
       console.warn(`[worker] strategy=${strategy.name} failed:`, lastError);
     }
   }
 
+  let diagFormats = '';
+  if (isYouTube && /Requested format is not available/i.test(lastError)) {
+    try {
+      const fArgs = ['--no-playlist', '--no-warnings', '-F', '--remote-components', 'ejs:github'];
+      if (hasDeno) fArgs.push('--js-runtimes', 'deno');
+      if (hasCookies && resolvedCookiesPath) fArgs.push('--cookies', resolvedCookiesPath);
+      fArgs.push(url);
+      const { stdout, stderr } = await execFileAsync('yt-dlp', fArgs, {
+        timeout: 25_000,
+        maxBuffer: 4 * 1024 * 1024,
+      });
+      const tail = String(stdout || stderr || '')
+        .trim()
+        .split('\n')
+        .slice(-8)
+        .join(' | ');
+      if (tail) diagFormats = ` [formats: ${tail.slice(0, 260)}]`;
+    } catch {
+      // ignore diagnostic failure
+    }
+  }
+
   await cleanupJobFiles();
-  throw new Error(lastError);
+  const meta = `[pot=${potServerReady} deno=${hasDeno} ytdlp=${ytdlpVersion || '?'}]`;
+  const summary = strategyErrors.slice(0, 3).join(' ; ');
+  throw new Error(`${lastError} ${meta}${diagFormats}${summary ? ` [tries: ${summary}]` : ''}`);
 }
 
 const server = http.createServer(async (req, res) => {
   const reqUrl = new URL(req.url || '/', `http://localhost:${PORT}`);
 
   if (req.method === 'GET' && reqUrl.pathname === '/health') {
+    const potNow = potServerReady || (await pingPotServer());
+    potServerReady = potNow;
     sendJson(res, 200, {
       ok: true,
       cookies: Boolean(resolvedCookiesPath && fs.existsSync(resolvedCookiesPath)),
       cookiesFormat: cookiesStatus,
       deno: fs.existsSync('/usr/local/bin/deno'),
+      potServer: potNow,
+      potError: potNow ? null : potServerError,
+      ytdlp: ytdlpVersion,
     });
     return;
   }

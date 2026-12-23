@@ -773,7 +773,7 @@ async function resolveWithCustomApi(params: {
         );
       }
       throw new Error(
-        `El servicio de descarga respondió HTTP ${res.status}${errText ? `: ${errText.slice(0, 140)}` : ''}`,
+        `El servicio de descarga respondió HTTP ${res.status}${errText ? `: ${errText.slice(0, 700)}` : ''}`,
       );
     }
 
